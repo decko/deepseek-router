@@ -1,12 +1,11 @@
 [Unit]
 Description=DeepSeek peak/off-peak router for Hermes Agent
-After=network-online.target
-Wants=network-online.target
+# User unit: network-online.target is inert here and startup needs no network.
 
 [Service]
 Type=simple
-WorkingDirectory=__ROOT__
-ExecStart=__ROOT__/.venv/bin/python -m deepseek_router --env-file __ENV_FILE__
+WorkingDirectory=__ROOT_Q__
+ExecStart=__PYTHON_Q__ -m deepseek_router --env-file __ENV_FILE_Q__
 Restart=on-failure
 RestartSec=3
 Environment=PYTHONUNBUFFERED=1
@@ -14,6 +13,19 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=deepseek-router
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryHigh=384M
+MemoryMax=512M
+TasksMax=64
 
 [Install]
 WantedBy=default.target

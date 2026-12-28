@@ -94,7 +94,10 @@ def load_holidays_file(
     path: str | Path = DEFAULT_HOLIDAYS_PATH,
     extra_text: str = "",
 ) -> tuple[dict[str, str], dict[str, Any]]:
-    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{path}: cannot load holiday calendar: {exc}") from exc
     if not isinstance(payload, dict) or not isinstance(payload.get("holidays"), list):
         raise ValueError(f"{path}: expected an object with a 'holidays' list")
     return build_holidays(payload["holidays"], extra_text), payload
@@ -143,7 +146,7 @@ def collect_windows(
 class Status:
     is_peak: bool
     since: datetime | None
-    until: datetime
+    until: datetime | None
     next_is_peak: bool
     remaining_seconds: float
     reason: str
@@ -181,7 +184,11 @@ def get_status(now: datetime, holidays: Mapping[str, str]) -> Status:
 
     upcoming = next(((start, end) for start, end in windows if start > now), None)
     if upcoming is None:
-        raise RuntimeError("no upcoming peak window found within 30 days")
+        # A long extra-holiday span can cover the 30-day display window; look
+        # further before giving up rather than turning /status and chat into 500s.
+        windows = collect_windows(now, holidays, forward_days=400)
+        upcoming = next(((start, end) for start, end in windows if start > now), None)
+
     previous_end = None
     for _start, end in windows:
         if end <= now:
@@ -190,6 +197,16 @@ def get_status(now: datetime, holidays: Mapping[str, str]) -> Status:
             break
 
     reason, holiday = _off_peak_reason(now, holidays)
+    if upcoming is None:
+        return Status(
+            is_peak=False,
+            since=previous_end,
+            until=None,
+            next_is_peak=False,
+            remaining_seconds=0.0,
+            reason="no-upcoming-peak",
+            holiday=holiday,
+        )
     return Status(
         is_peak=False,
         since=previous_end,

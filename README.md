@@ -69,9 +69,17 @@ for `/healthz`. Useful commands:
 ./install.sh --uninstall
 systemctl --user status deepseek-router.service
 journalctl --user -u deepseek-router.service -f
-curl -s http://127.0.0.1:9137/status | python3 -m json.tool
+curl -s -H "Authorization: Bearer $DEEPSEEK_ROUTER_TOKEN" http://127.0.0.1:9137/status | python3 -m json.tool
 ./.venv/bin/python -m unittest discover -s tests -v
 ```
+
+The installer reads the port and token with the same `.env` parser as the
+service, writes the token atomically at mode 0600, renders the unit without
+`sed`, probes `/healthz` for the router's identity, and then probes the
+authenticated `/v1/models` endpoint. It installs the pinned dependency lock
+(`requirements.txt`, generated from `requirements.in` by `uv pip compile`;
+FastAPI >=0.164 is required for `max_body_size`, pinned to 0.170.1). The
+systemd user unit includes hardening and `MemoryMax=512M`.
 
 The service reads keys from `~/.hermes/.env` at startup (`--env-file`):
 `DEEPSEEK_API_KEY`, `OPENCODE_GO_API_KEY`, plus any configured fallback key
@@ -96,14 +104,38 @@ next ready provider; cooldown starts at `BASE_SECONDS`, multiplies by `FACTOR`
 per consecutive failure, caps at `MAX_SECONDS`, and is cleared by a successful
 request. Defaults: base 60s, factor 2, max 1800s (30m), jitter 0.2. Override
 with `DEEPSEEK_ROUTER_BACKOFF_BASE_SECONDS`, `_FACTOR`, `_MAX_SECONDS`,
-`_JITTER`. A provider's `Retry-After` header is honored (capped at `MAX_SECONDS`).
-If all providers are cooling down the router returns 503
+`_JITTER`. `Retry-After` is honored in numeric and HTTP-date form (capped at
+`MAX_SECONDS`); jitter never reduces a delay below the honored `Retry-After`
+floor. If all providers are cooling down the router returns 503
 `all_providers_cooling_down` with `Retry-After`. Streaming failover happens
-before SSE starts; a mid-stream failure cannot be replayed transparently.
+before SSE starts; a mid-stream failure cannot be replayed transparently, but it
+does put that provider into cooldown (success is recorded only after a
+non-streaming body is read or a stream completes normally). Concurrent requests
+re-check provider cooldown before each attempt and do not multiply one
+provider's backoff for the same incident.
 
 `/status` includes `provider_pools` with each provider's failures, remaining
 cooldown, successes, errors, last status and last error, plus the backoff
-settings.
+settings. `last_error` excludes upstream response bodies.
+
+### Limits and security notes
+
+- `DEEPSEEK_ROUTER_MAX_BODY_BYTES` (default 32 MiB) caps request bodies via
+  FastAPI's `max_body_size`; oversized requests get 413 before parsing.
+- `DEEPSEEK_ROUTER_MAX_RESPONSE_BYTES` (default 64 MiB) caps buffered
+  non-streaming responses; `DEEPSEEK_ROUTER_MAX_ERROR_BODY_BYTES` (default
+  1 MiB) caps error bodies retained for pass-through/failover.
+- `/status` requires the router bearer token, and `Host` is checked against
+  `DEEPSEEK_ROUTER_ALLOWED_HOSTS` (default `127.0.0.1,localhost`).
+- Upstream cookies are discarded (no shared cookie jar); `Set-Cookie` and
+  repeated `WWW-Authenticate` challenges are not comma-merged/passed through.
+- `DEEPSEEK_ROUTER_FAKE_NOW` is a test-only clock override; when set, a warning
+  is logged and `/status` reports `fake_now`.
+- `DEEPSEEK_ROUTER_SHUTDOWN_TIMEOUT` (default 10s) bounds Uvicorn graceful
+  shutdown so stopping the service does not hang mid-stream.
+- The service is loopback-bound for a single local user. While it is stopped, a
+  co-resident local user could bind `127.0.0.1:9137` and impersonate it; use a
+  dedicated user/host or firewall if the machine is multi-user.
 
 ## Endpoints
 
@@ -114,9 +146,10 @@ Base URL: `http://127.0.0.1:9137`
   passed through. Model is rewritten per upstream; `deepseek-auto` is the
   alias Hermes is configured with.
 - `GET /v1/models` — authenticated; lists `deepseek-auto`.
-- `GET /status` — current side, upstream/model, next switch, holiday calendar,
-  request/error counters. No secrets; localhost only.
-- `GET /healthz` — liveness.
+- `GET /status` — authenticated; current side, upstream/model, next switch,
+  holiday calendar, provider pool state and counters. Upstream error bodies are
+  not included.
+- `GET /healthz` — unauthenticated liveness (router identity/version only).
 - Other `/v1/*` paths return a clear 404 (only chat completions/models are
   implemented; Hermes uses `chat_completions` for this model).
 
@@ -134,8 +167,10 @@ Hermes' own DeepSeek / OpenCode Go profiles at the boundary:
 - Reasoning effort: Hermes' `reasoning_effort` is clamped to DeepSeek's
   `low/medium/high/max` (`xhigh`/`ultra`→`max`, `minimal`→`low`); `none` maps to
   `thinking: {type: disabled}`. DeepSeek gets an explicit `thinking` toggle;
-  OpenCode Go gets top-level `reasoning_effort` (no `thinking`) like Hermes'
-  OpenCode profile.
+  peak providers get top-level `reasoning_effort` (no `thinking`) for
+  `low/medium/high/max`. For peak, `none` sends `thinking: {type: disabled}`,
+  absent/unrecognized effort sends `thinking: {type: enabled}`, and an
+  unrecognized effort string is dropped rather than forwarded.
 - Messages: `reasoning` and `reasoning_details` are stripped for both upstreams
   (only `reasoning_content` is replayed); replayed assistant tool-call messages
   without `reasoning_content` get the same single-space pad Hermes uses for
@@ -155,18 +190,24 @@ Hermes' own DeepSeek / OpenCode Go profiles at the boundary:
 `data/holidays.json` is a copy of the GNOME extension's calendar. The State
 Council publishes next year's schedule around November; update both files and
 bump `updated`. `DEEPSEEK_ROUTER_EXTRA_HOLIDAYS` accepts comma/space-separated
-dates or inclusive `YYYY-MM-DD..YYYY-MM-DD` ranges for ad-hoc dates. After 2027
-`/status` still reports the calendar years; add dates or update the JSON.
+dates or inclusive `YYYY-MM-DD..YYYY-MM-DD` ranges for ad-hoc dates. The router
+extends its peak-window search beyond 30 days when a long extra-holiday span
+covers the display window, and logs/returns a `holiday_calendar_warning` in
+`/status` when the bundled calendar no longer covers the current year. After
+2027 add dates or update `data/holidays.json`.
 
 ## Layout
 
 - `deepseek_router/schedule.py` — schedule logic + holiday JSON loader.
-- `deepseek_router/router.py` — FastAPI app, auth, adaptation, proxying.
+- `deepseek_router/router.py` — FastAPI app, auth, adaptation, pools, proxying.
+- `deepseek_router/env.py` — shared `.env` parser/token writer used by the service and installer.
 - `deepseek_router/__main__.py` — CLI/entrypoint (`--env-file`, `--port`,
-  `--now` test override).
+  `--now` test override, graceful-shutdown timeout).
+- `requirements.in` / `requirements.txt` — direct deps and generated exact lock.
 - `tests/test_schedule.py` — boundary/status tests mirroring the extension.
 - `tests/test_router.py` — mocked-upstream HTTP tests (routing, adaptation,
   streaming, errors, auth).
 - `tests/test_pool.py` — provider fallback, cooldown/backoff, Retry-After and
   all-providers-failed tests.
-- `deepseek-router.service` — systemd user unit template.
+- `tests/test_audit_fixes.py` — 2026-12-28 audit regression tests.
+- `deepseek-router.service` — hardened systemd user unit template.
