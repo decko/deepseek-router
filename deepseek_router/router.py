@@ -2,7 +2,7 @@
 
 Hermes calls this service as a normal ``chat_completions`` provider. On every
 request the router checks the DeepSeek schedule (UTC, Chinese public holidays
-included) and forwards the call to exactly one upstream side's provider pool:
+included) and forwards the call to the selected side's ordered provider pool:
 
   off-peak  -> DeepSeek platform  (model ``deepseek-flash``)
   peak      -> OpenCode Go       (model ``deepseek-v4.1-flash``)
@@ -15,17 +15,20 @@ every provider fails, the last upstream error is returned so Hermes surfaces it.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hmac
 import json
 import logging
 import math
 import random
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Mapping
 from urllib.parse import urlparse
@@ -33,6 +36,7 @@ from urllib.parse import urlparse
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import __version__
 from .schedule import (
@@ -59,6 +63,7 @@ HOP_BY_HOP_HEADERS = frozenset({
     "upgrade",
     "content-encoding",
     "content-length",
+    "set-cookie",
 })
 
 # DeepSeek V4 accepts low..max; Hermes' wider ladder is clamped like its own
@@ -77,12 +82,55 @@ DISABLED_EFFORTS = frozenset({"none", "false", "disabled", "off"})
 # Request errors that another provider would also reject; do not fail over or
 # put the provider into cooldown for these.
 NON_RETRYABLE_HTTP_STATUSES = frozenset({400, 413, 415, 422})
+MAX_JSON_DEPTH = 128
 
 ATTRIBUTION_HEADERS = {
     "HTTP-Referer": "https://hermes-agent.nousresearch.com",
     "X-Title": "Hermes Agent",
     "User-Agent": "hermes-agent",
 }
+
+
+class _NoCookieJar(httpx.Cookies):
+    """Do not retain or replay upstream cookies between requests."""
+
+    def extract_cookies(self, response: httpx.Response) -> None:  # pragma: no cover - httpx API
+        return None
+
+
+class _ClientDisconnected(Exception):
+    pass
+
+
+class _ResponseTooLarge(Exception):
+    pass
+
+
+class _RequestProblem(Exception):
+    def __init__(self, status: int, message: str, code: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.code = code
+
+
+def _log_safe(value: Any, limit: int = 200) -> str:
+    """Render untrusted text safely for one-line journal logs."""
+    parts: list[str] = []
+    for char in str(value):
+        if char == "\\":
+            parts.append("\\\\")
+        elif char == "\n":
+            parts.append("\\n")
+        elif char == "\r":
+            parts.append("\\r")
+        elif char == "\t":
+            parts.append("\\t")
+        elif char.isprintable():
+            parts.append(char)
+        else:
+            parts.append(f"\\x{ord(char):02x}")
+    return "".join(parts)[:limit]
 
 
 @dataclass(frozen=True)
@@ -119,7 +167,44 @@ class Settings:
     backoff_factor: float = 2.0
     backoff_max_seconds: float = 1800.0
     backoff_jitter: float = 0.2
+    max_body_size_bytes: int = 32 * 1024 * 1024
+    max_response_bytes: int = 64 * 1024 * 1024
+    max_error_body_bytes: int = 1024 * 1024
+    shutdown_timeout: float = 10.0
+    allowed_hosts: tuple[str, ...] = ("127.0.0.1", "localhost")
     fake_now: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if not 1 <= int(self.port) <= 65535:
+            raise ValueError("port must be between 1 and 65535")
+        for field_name in (
+            "connect_timeout",
+            "read_timeout",
+            "backoff_base_seconds",
+            "backoff_factor",
+            "backoff_max_seconds",
+            "backoff_jitter",
+            "shutdown_timeout",
+        ):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise ValueError(f"{field_name} must be a finite number")
+        if self.connect_timeout <= 0 or self.read_timeout <= 0 or self.shutdown_timeout < 0:
+            raise ValueError("timeouts must be positive")
+        if self.backoff_base_seconds <= 0:
+            raise ValueError("backoff_base_seconds must be > 0")
+        if self.backoff_factor < 1:
+            raise ValueError("backoff_factor must be >= 1")
+        if self.backoff_max_seconds < self.backoff_base_seconds:
+            raise ValueError("backoff_max_seconds must be >= backoff_base_seconds")
+        if not 0.0 <= self.backoff_jitter <= 0.5:
+            raise ValueError("backoff_jitter must be between 0 and 0.5")
+        for field_name in ("max_body_size_bytes", "max_response_bytes", "max_error_body_bytes"):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{field_name} must be a positive integer")
+        if not self.allowed_hosts or any(not h.strip() for h in self.allowed_hosts):
+            raise ValueError("allowed_hosts must contain at least one host")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -134,25 +219,48 @@ class Settings:
         def number(name: str, default: str) -> float:
             raw = value(name, default)
             try:
-                return float(raw)
+                parsed = float(raw)
             except ValueError as exc:
                 raise ValueError(f"{name} must be a number, got {raw!r}") from exc
+            if not math.isfinite(parsed):
+                raise ValueError(f"{name} must be a finite number, got {raw!r}")
+            return parsed
+
+        def integer(name: str, default: str) -> int:
+            raw = value(name, default)
+            try:
+                return int(raw)
+            except ValueError as exc:
+                raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
 
         def fallbacks(prefix: str) -> tuple[ProviderSpec, ...]:
+            indices: set[int] = set()
+            for key in source:
+                head = f"{prefix}_FALLBACK_"
+                if not key.startswith(head):
+                    continue
+                match = re.match(r"^(\d+)_", key[len(head):])
+                if match:
+                    indices.add(int(match.group(1)))
+            if not indices:
+                return ()
+            if min(indices) < 1:
+                raise ValueError(f"{prefix}_FALLBACK numbering starts at 1")
+            expected = set(range(1, max(indices) + 1))
+            missing = sorted(expected - indices)
+            if missing:
+                raise ValueError(f"{prefix}_FALLBACK_{missing[0]}_* is missing (numbering must be contiguous)")
             items: list[ProviderSpec] = []
-            index = 1
-            while True:
-                base_raw = source.get(f"{prefix}_FALLBACK_{index}_BASE_URL")
-                if base_raw is None or not str(base_raw).strip():
-                    break
-                base = str(base_raw).strip()
-
-                def f(field: str, default: str = "") -> str:
-                    raw = source.get(f"{prefix}_FALLBACK_{index}_{field}")
+            for index in sorted(indices):
+                def f(field: str, default: str = "", idx: int = index) -> str:
+                    raw = source.get(f"{prefix}_FALLBACK_{idx}_{field}")
                     return default if raw is None or not str(raw).strip() else str(raw).strip()
 
+                base = f("BASE_URL")
                 model = f("MODEL")
                 key_env = f("KEY_ENV")
+                if not base:
+                    raise ValueError(f"{prefix}_FALLBACK_{index}_BASE_URL is required")
                 if not model or not key_env:
                     raise ValueError(
                         f"{prefix}_FALLBACK_{index}_BASE_URL is set but MODEL and KEY_ENV are required"
@@ -163,29 +271,19 @@ class Settings:
                     model=model,
                     key_env=key_env,
                 ))
-                index += 1
             return tuple(items)
-
-        backoff_base = number("DEEPSEEK_ROUTER_BACKOFF_BASE_SECONDS", "60")
-        backoff_factor = number("DEEPSEEK_ROUTER_BACKOFF_FACTOR", "2")
-        backoff_max = number("DEEPSEEK_ROUTER_BACKOFF_MAX_SECONDS", "1800")
-        backoff_jitter = number("DEEPSEEK_ROUTER_BACKOFF_JITTER", "0.2")
-        if backoff_base <= 0:
-            raise ValueError("DEEPSEEK_ROUTER_BACKOFF_BASE_SECONDS must be > 0")
-        if backoff_factor < 1:
-            raise ValueError("DEEPSEEK_ROUTER_BACKOFF_FACTOR must be >= 1")
-        if backoff_max < backoff_base:
-            raise ValueError("DEEPSEEK_ROUTER_BACKOFF_MAX_SECONDS must be >= BASE_SECONDS")
-        if not 0.0 <= backoff_jitter <= 0.5:
-            raise ValueError("DEEPSEEK_ROUTER_BACKOFF_JITTER must be between 0 and 0.5")
 
         fake_raw = value("DEEPSEEK_ROUTER_FAKE_NOW", "")
         fake_now = None
         if fake_raw:
             fake_now = as_utc(datetime.fromisoformat(fake_raw.replace("Z", "+00:00")))
+        allowed_hosts = tuple(
+            host.strip() for host in value("DEEPSEEK_ROUTER_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
+            if host.strip()
+        )
         return cls(
             host=value("DEEPSEEK_ROUTER_HOST", "127.0.0.1"),
-            port=int(value("DEEPSEEK_ROUTER_PORT", "9137")),
+            port=integer("DEEPSEEK_ROUTER_PORT", "9137"),
             model_alias=value("DEEPSEEK_ROUTER_MODEL_ALIAS", "deepseek-auto"),
             offpeak_name=value("DEEPSEEK_ROUTER_OFFPEAK_NAME", "deepseek-platform"),
             offpeak_base_url=value("DEEPSEEK_ROUTER_OFFPEAK_BASE_URL", "https://api.deepseek.com/v1"),
@@ -202,10 +300,15 @@ class Settings:
             extra_holidays=value("DEEPSEEK_ROUTER_EXTRA_HOLIDAYS", ""),
             connect_timeout=number("DEEPSEEK_ROUTER_CONNECT_TIMEOUT", "15"),
             read_timeout=number("DEEPSEEK_ROUTER_READ_TIMEOUT", "600"),
-            backoff_base_seconds=backoff_base,
-            backoff_factor=backoff_factor,
-            backoff_max_seconds=backoff_max,
-            backoff_jitter=backoff_jitter,
+            backoff_base_seconds=number("DEEPSEEK_ROUTER_BACKOFF_BASE_SECONDS", "60"),
+            backoff_factor=number("DEEPSEEK_ROUTER_BACKOFF_FACTOR", "2"),
+            backoff_max_seconds=number("DEEPSEEK_ROUTER_BACKOFF_MAX_SECONDS", "1800"),
+            backoff_jitter=number("DEEPSEEK_ROUTER_BACKOFF_JITTER", "0.2"),
+            max_body_size_bytes=integer("DEEPSEEK_ROUTER_MAX_BODY_BYTES", str(32 * 1024 * 1024)),
+            max_response_bytes=integer("DEEPSEEK_ROUTER_MAX_RESPONSE_BYTES", str(64 * 1024 * 1024)),
+            max_error_body_bytes=integer("DEEPSEEK_ROUTER_MAX_ERROR_BODY_BYTES", str(1024 * 1024)),
+            shutdown_timeout=number("DEEPSEEK_ROUTER_SHUTDOWN_TIMEOUT", "10"),
+            allowed_hosts=allowed_hosts,
             fake_now=fake_now,
         )
 
@@ -327,6 +430,10 @@ def adapt_payload(body: Mapping[str, Any], target: Target) -> dict[str, Any]:
         if isinstance(response_format, dict) and response_format.get("type") == "json_schema":
             out["response_format"] = {"type": "json_object"}
     else:
+        # Peak providers accept top-level reasoning_effort for low..max. For
+        # none/absent/unrecognized values, use the thinking toggle like the
+        # DeepSeek/Kimi-compatible peak profiles; unrecognized values are
+        # dropped rather than forwarded.
         if effort == "none":
             out["thinking"] = {"type": "disabled"}
             out.pop("reasoning_effort", None)
@@ -356,6 +463,63 @@ def adapt_payload(body: Mapping[str, Any], target: Target) -> dict[str, Any]:
     return out
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def _validate_json_value(value: Any, depth: int = 0) -> None:
+    if depth > MAX_JSON_DEPTH:
+        raise ValueError(f"JSON nesting exceeds {MAX_JSON_DEPTH} levels")
+    if isinstance(value, str):
+        if any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+            raise ValueError("strings must not contain lone surrogates")
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("numbers must be finite")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("object keys must be strings")
+            _validate_json_value(key, depth + 1)
+            _validate_json_value(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            _validate_json_value(item, depth + 1)
+
+
+def _parse_request_body(raw: bytes) -> dict[str, Any]:
+    if len(raw) == 0:
+        raise _RequestProblem(400, "Request body must be a JSON object", "invalid_json")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _RequestProblem(400, "Request body must be valid UTF-8", "invalid_encoding") from exc
+    try:
+        body = json.loads(text, parse_constant=_reject_json_constant)
+    except RecursionError as exc:
+        raise _RequestProblem(400, "Request body JSON nesting is too deep", "invalid_json") from exc
+    except ValueError as exc:
+        raise _RequestProblem(400, "Request body must be valid JSON", "invalid_json") from exc
+    if not isinstance(body, dict):
+        raise _RequestProblem(400, "Request body must be a JSON object", "invalid_json")
+    try:
+        _validate_json_value(body)
+        if "stream" in body and not isinstance(body["stream"], bool):
+            raise ValueError("'stream' must be a boolean")
+    except ValueError as exc:
+        raise _RequestProblem(400, f"Invalid request body: {exc}", "invalid_request") from exc
+    return body
+
+
+def _serialize_payload(payload: Mapping[str, Any]) -> bytes:
+    return json.dumps(
+        payload,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+
+
 def _error(
     status_code: int,
     message: str,
@@ -380,13 +544,25 @@ def _authorized(request: Request, token: str) -> bool:
     scheme, _, value = header.partition(" ")
     if scheme.lower() != "bearer" or not value.strip():
         return False
-    return hmac.compare_digest(value.strip(), token)
+    try:
+        candidate = value.strip().encode("utf-8")
+        expected = token.encode("utf-8")
+    except UnicodeError:
+        return False
+    return hmac.compare_digest(candidate, expected)
+
+
+def _safe_session(value: str | None) -> str | None:
+    if not value or len(value) > 200:
+        return None
+    if all(0x20 <= ord(char) <= 0x7E for char in value):
+        return value
+    return None
 
 
 def _upstream_headers(
     target: Target,
     env: Mapping[str, str],
-    incoming: Mapping[str, str],
     *,
     session: str | None,
     stream: bool,
@@ -394,41 +570,72 @@ def _upstream_headers(
     key = str(env.get(target.key_env) or "").strip()
     if not key:
         return None
-    accept = incoming.get("accept") or ("text/event-stream" if stream else "application/json")
     headers = {
         "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
-        "Accept": accept,
+        "Accept": "text/event-stream" if stream else "application/json",
         "Accept-Encoding": "identity",
-        "User-Agent": incoming.get("user-agent") or f"deepseek-router/{__version__}",
+        "User-Agent": f"deepseek-router/{__version__}",
     }
     if target.opencode_session:
-        if not session:
-            session = f"oneshot-{uuid.uuid4().hex[:16]}"
-        headers["x-opencode-session"] = session
+        safe = _safe_session(session) or f"oneshot-{uuid.uuid4().hex[:16]}"
+        headers["x-opencode-session"] = safe
         headers.update(ATTRIBUTION_HEADERS)
     return headers
 
 
 def _response_headers(upstream: httpx.Response, side: str, provider_name: str) -> dict[str, str]:
-    headers = {
-        key: value
-        for key, value in upstream.headers.items()
-        if key.lower() not in HOP_BY_HOP_HEADERS
-    }
+    headers: dict[str, str] = {}
+    for key, value in upstream.headers.multi_items():
+        lower = key.lower()
+        if lower in HOP_BY_HOP_HEADERS:
+            continue
+        if lower == "www-authenticate" and lower in headers:
+            # Repeated challenges cannot be comma-merged; keep the first one.
+            continue
+        headers[lower] = value if lower not in headers else f"{headers[lower]}, {value}"
     headers["x-deepseek-router-route"] = side
     headers["x-deepseek-router-provider"] = provider_name
     return headers
 
 
-def _retry_after_seconds(headers: Mapping[str, str]) -> float | None:
+def _parse_retry_after(headers: Mapping[str, str]) -> tuple[float | None, str | None]:
     raw = headers.get("retry-after")
     if not raw:
-        return None
+        return None, None
+    raw_log = _log_safe(raw, 100)
+    text = str(raw).strip()
     try:
-        return max(0.0, float(str(raw).strip()))
+        parsed = float(text)
+        if math.isfinite(parsed):
+            return max(0.0, parsed), raw_log
+        return None, raw_log
     except ValueError:
-        return None
+        pass
+    try:
+        when = parsedate_to_datetime(text)
+        if when is None:
+            return None, raw_log
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds()), raw_log
+    except (TypeError, ValueError, OverflowError):
+        return None, raw_log
+
+
+def _retry_after_seconds(headers: Mapping[str, str]) -> float | None:
+    return _parse_retry_after(headers)[0]
+
+
+async def _read_limited(upstream: httpx.Response, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in upstream.aiter_bytes():
+        total += len(chunk)
+        if total > limit:
+            raise _ResponseTooLarge()
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @dataclass
@@ -459,6 +666,22 @@ def create_app(
         raise ValueError(f"{settings.token_env} is not set; refusing to start without a router token")
 
     holidays, holiday_meta = load_holidays_file(settings.holidays_path, settings.extra_holidays)
+    holiday_year_list = sorted({int(key[:4]) for key in holidays})
+    calendar_warning = None
+    if not holiday_year_list:
+        calendar_warning = "bundled holiday calendar is empty; update data/holidays.json or set DEEPSEEK_ROUTER_EXTRA_HOLIDAYS"
+    elif datetime.now(timezone.utc).year > max(holiday_year_list):
+        calendar_warning = (
+            f"bundled holiday calendar ends in {max(holiday_year_list)}; "
+            "update data/holidays.json or set DEEPSEEK_ROUTER_EXTRA_HOLIDAYS"
+        )
+    if calendar_warning:
+        LOGGER.warning("%s", calendar_warning)
+    if settings.fake_now is not None:
+        LOGGER.warning(
+            "DEEPSEEK_ROUTER_FAKE_NOW is set to %s; the schedule clock is pinned (testing only)",
+            _iso_z(settings.fake_now),
+        )
 
     def clock() -> datetime:
         if now_fn is not None:
@@ -482,20 +705,29 @@ def create_app(
         message: str = "",
         retry_after: float | None = None,
     ) -> float:
-        rt.failures += 1
+        now_m = monotonic()
         rt.errors += 1
         rt.last_status = status
-        rt.last_error = message[:500]
+        rt.last_error = _log_safe(message, 300)
+        if rt.cooldown_until > now_m:
+            # Concurrent request already put this provider into cooldown; do
+            # not multiply the backoff for one incident.
+            return max(0.0, rt.cooldown_until - now_m)
+        rt.failures += 1
         exponent = min(rt.failures - 1, 60)
         try:
             base_delay = settings.backoff_base_seconds * (settings.backoff_factor ** exponent)
         except OverflowError:
             base_delay = settings.backoff_max_seconds
-        delay = min(max(base_delay, retry_after or 0.0), settings.backoff_max_seconds)
+        delay = min(base_delay, settings.backoff_max_seconds)
+        floor = 0.0
+        if retry_after is not None:
+            floor = min(max(retry_after, 0.0), settings.backoff_max_seconds)
+            delay = max(delay, floor)
         if settings.backoff_jitter:
             delay *= 1.0 + random.uniform(-settings.backoff_jitter, settings.backoff_jitter)
-            delay = max(0.0, min(delay, settings.backoff_max_seconds))
-        rt.cooldown_until = monotonic() + delay
+        delay = min(max(max(delay, floor), 0.0), settings.backoff_max_seconds)
+        rt.cooldown_until = now_m + delay
         return delay
 
     def record_success(rt: ProviderRuntime, *, status: int = 200) -> None:
@@ -529,7 +761,12 @@ def create_app(
             write=30.0,
             pool=30.0,
         )
-        async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            transport=transport,
+        ) as client:
+            # Discard upstream cookies: no shared jar across sessions or providers.
+            client._cookies = _NoCookieJar()
             application.state.client = client
             yield
 
@@ -540,7 +777,9 @@ def create_app(
         redoc_url=None,
         openapi_url=None,
         lifespan=lifespan,
+        max_body_size=settings.max_body_size_bytes,
     )
+    application.add_middleware(TrustedHostMiddleware, allowed_hosts=list(settings.allowed_hosts))
     application.state.settings = settings
     application.state.env = runtime_env
     application.state.token = token
@@ -556,13 +795,15 @@ def create_app(
         return {"ok": True, "service": "deepseek-router", "version": __version__}
 
     @application.get("/status")
-    async def status() -> dict[str, Any]:
+    async def status(request: Request) -> Any:
+        if not _authorized(request, token):
+            return _error(401, "Invalid or missing router token", error_type="authentication_error", code="invalid_api_key")
         now = clock()
         current = get_status(now, holidays)
         side = side_for(current)
         target = pools[side][0].target
         now_m = monotonic()
-        years = sorted({key[:4] for key in holidays})
+        years = [str(year) for year in holiday_year_list]
         return {
             "service": "deepseek-router",
             "version": __version__,
@@ -582,6 +823,8 @@ def create_app(
             "remaining_seconds": int(current.remaining_seconds),
             "holiday_calendar_years": years,
             "holiday_calendar_updated": holiday_meta.get("updated"),
+            "holiday_calendar_warning": calendar_warning,
+            "fake_now": _iso_z(settings.fake_now),
             "requests": dict(counts),
             "errors": dict(errors),
             "provider_pools": {
@@ -593,6 +836,11 @@ def create_app(
                 "factor": settings.backoff_factor,
                 "max_seconds": settings.backoff_max_seconds,
                 "jitter": settings.backoff_jitter,
+            },
+            "limits": {
+                "max_body_size_bytes": settings.max_body_size_bytes,
+                "max_response_bytes": settings.max_response_bytes,
+                "max_error_body_bytes": settings.max_error_body_bytes,
             },
         }
 
@@ -615,25 +863,67 @@ def create_app(
         if not _authorized(request, token):
             return _error(401, "Invalid or missing router token", error_type="authentication_error", code="invalid_api_key")
 
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                declared_length = int(content_length)
+            except ValueError:
+                return _error(400, "Invalid Content-Length header", code="invalid_content_length")
+            if declared_length > settings.max_body_size_bytes:
+                return _error(
+                    413,
+                    f"Request body exceeds {settings.max_body_size_bytes} bytes",
+                    code="body_too_large",
+                )
+
         try:
-            body = await request.json()
+            raw = await request.body()
+            if len(raw) > settings.max_body_size_bytes:
+                return _error(
+                    413,
+                    f"Request body exceeds {settings.max_body_size_bytes} bytes",
+                    code="body_too_large",
+                )
+            body = await asyncio.to_thread(_parse_request_body, raw)
+        except _RequestProblem as exc:
+            return _error(exc.status, exc.message, code=exc.code)
         except Exception:
-            return _error(400, "Request body must be valid JSON")
-        if not isinstance(body, dict):
-            return _error(400, "Request body must be a JSON object")
+            LOGGER.exception("request body parse failed unexpectedly")
+            return _error(500, "DeepSeek router: internal request error", error_type="server_error", code="internal_error")
+        if len(raw) > settings.max_body_size_bytes:
+            return _error(413, f"Request body exceeds {settings.max_body_size_bytes} bytes", code="body_too_large")
 
         now = clock()
         current = get_status(now, holidays)
         side = side_for(current)
         counts[side] += 1
         pool = pools[side]
-        requested_model = str(body.get("model") or "")
+        requested_model_log = _log_safe(body.get("model") or "")
         incoming_session = request.headers.get("x-opencode-session") or None
-        session = incoming_session or (
+        session = _safe_session(incoming_session) or (
             f"oneshot-{uuid.uuid4().hex[:16]}"
             if any(rt.target.opencode_session for rt in pool)
             else None
         )
+
+        try:
+            base_adapted = adapt_payload(body, pool[0].target)
+            is_stream = bool(base_adapted.get("stream"))
+            payload_by_id: dict[int, bytes] = {}
+            for rt in pool:
+                payload_obj = dict(base_adapted)
+                payload_obj["model"] = rt.target.model
+                payload_by_id[id(rt)] = await asyncio.to_thread(_serialize_payload, payload_obj)
+        except (ValueError, TypeError, UnicodeError) as exc:
+            LOGGER.warning("route=%s request payload rejected: %s", side, _log_safe(exc))
+            return _error(400, "Request could not be prepared for upstream", code="invalid_request", side=side)
+        except Exception:
+            LOGGER.exception("route=%s payload preparation failed", side)
+            return _error(500, "DeepSeek router: internal request error", error_type="server_error", code="internal_error", side=side)
+
+        if await request.is_disconnected():
+            LOGGER.info("route=%s client disconnected before provider selection", side)
+            return Response(status_code=499)
 
         now_m = monotonic()
         ready = [rt for rt in pool if rt.cooldown_until <= now_m]
@@ -657,24 +947,54 @@ def create_app(
 
         client: httpx.AsyncClient = application.state.client
         last_failure: dict[str, Any] | None = None
+        attempt_number = 0
 
-        for attempt_index, rt in enumerate(ready, start=1):
+        async def send_with_disconnect(req: httpx.Request) -> httpx.Response:
+            task = asyncio.create_task(client.send(req, stream=is_stream))
+            try:
+                while not task.done():
+                    done, _ = await asyncio.wait({task}, timeout=0.25)
+                    if done:
+                        break
+                    if await request.is_disconnected():
+                        task.cancel()
+                        try:
+                            await task
+                        except BaseException:
+                            pass
+                        raise _ClientDisconnected()
+                return task.result()
+            except BaseException:
+                if not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except BaseException:
+                        pass
+                raise
+
+        for rt in ready:
+            if rt.cooldown_until > monotonic():
+                continue
+            if await request.is_disconnected():
+                LOGGER.info("route=%s client disconnected before provider attempt", side)
+                return Response(status_code=499)
+            attempt_number += 1
             target = rt.target
-            adapted = adapt_payload(body, target)
-            is_stream = bool(adapted.get("stream"))
             headers = _upstream_headers(
                 target,
                 runtime_env,
-                request.headers,
                 session=session,
                 stream=is_stream,
             )
             if headers is None:
                 message = f"DeepSeek router: {target.key_env} is not set"
-                delay = record_failure(rt, status=None, message=message)
+                rt.errors += 1
+                rt.last_status = None
+                rt.last_error = _log_safe(message, 300)
                 LOGGER.error(
-                    "route=%s provider=%s attempt=%d configuration error: %s is not set delay=%.1fs",
-                    side, target.name, attempt_index, target.key_env, delay,
+                    "route=%s provider=%s attempt=%d configuration error: %s is not set",
+                    side, target.name, attempt_number, target.key_env,
                 )
                 last_failure = {
                     "kind": "json",
@@ -686,20 +1006,37 @@ def create_app(
                 }
                 continue
 
-            url = target.base_url.rstrip("/") + "/chat/completions"
-            payload = json.dumps(adapted, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            upstream_request = client.build_request("POST", url, headers=headers, content=payload)
-            started = time.monotonic()
-
             try:
-                upstream = await client.send(upstream_request, stream=is_stream)
+                url = target.base_url.rstrip("/") + "/chat/completions"
+                upstream_request = client.build_request(
+                    "POST",
+                    url,
+                    headers=headers,
+                    content=payload_by_id[id(rt)],
+                )
+            except (ValueError, TypeError, UnicodeError, httpx.InvalidURL) as exc:
+                LOGGER.warning(
+                    "route=%s provider=%s attempt=%d request build rejected: %s",
+                    side, target.name, attempt_number, _log_safe(f"{type(exc).__name__}: {exc}"),
+                )
+                return _error(400, "Request could not be prepared for upstream", code="invalid_request", side=side)
+            except Exception:
+                LOGGER.exception("route=%s provider=%s request build failed", side, target.name)
+                return _error(500, "DeepSeek router: internal request error", error_type="server_error", code="internal_error", side=side)
+
+            started = time.monotonic()
+            try:
+                upstream = await send_with_disconnect(upstream_request)
+            except _ClientDisconnected:
+                LOGGER.info("route=%s provider=%s attempt=%d client disconnected", side, target.name, attempt_number)
+                return Response(status_code=499)
             except httpx.TimeoutException as exc:
                 message = f"DeepSeek router: upstream {target.label} timed out ({type(exc).__name__})"
-                delay = record_failure(rt, status=None, message=f"{type(exc).__name__}: {str(exc)[:200]}")
+                delay = record_failure(rt, status=None, message=f"{type(exc).__name__}: {exc}")
                 LOGGER.warning(
                     "route=%s provider=%s attempt=%d requested_model=%s upstream=%s timeout=%s "
                     "delay=%.1fs elapsed_ms=%.0f",
-                    side, target.name, attempt_index, requested_model, target.model,
+                    side, target.name, attempt_number, requested_model_log, target.model,
                     type(exc).__name__, delay, (time.monotonic() - started) * 1000,
                 )
                 last_failure = {
@@ -713,12 +1050,12 @@ def create_app(
                 continue
             except httpx.RequestError as exc:
                 message = f"DeepSeek router: upstream {target.label} request failed: {type(exc).__name__}"
-                delay = record_failure(rt, status=None, message=f"{type(exc).__name__}: {str(exc)[:200]}")
+                delay = record_failure(rt, status=None, message=f"{type(exc).__name__}: {exc}")
                 LOGGER.warning(
                     "route=%s provider=%s attempt=%d requested_model=%s upstream=%s error=%s: %s "
                     "delay=%.1fs elapsed_ms=%.0f",
-                    side, target.name, attempt_index, requested_model, target.model,
-                    type(exc).__name__, str(exc)[:200], delay, (time.monotonic() - started) * 1000,
+                    side, target.name, attempt_number, requested_model_log, target.model,
+                    type(exc).__name__, _log_safe(exc), delay, (time.monotonic() - started) * 1000,
                 )
                 last_failure = {
                     "kind": "json",
@@ -733,16 +1070,57 @@ def create_app(
             latency_ms = (time.monotonic() - started) * 1000
             out_headers = _response_headers(upstream, side, target.name)
 
+            if 300 <= upstream.status_code < 400:
+                try:
+                    await _read_limited(upstream, min(settings.max_error_body_bytes, 64 * 1024))
+                except (httpx.RequestError, _ResponseTooLarge):
+                    pass
+                await upstream.aclose()
+                message = f"DeepSeek router: upstream {target.label} returned HTTP {upstream.status_code} redirect"
+                delay = record_failure(rt, status=upstream.status_code, message=f"HTTP {upstream.status_code} redirect")
+                LOGGER.warning(
+                    "route=%s provider=%s attempt=%d requested_model=%s upstream_model=%s "
+                    "status=%d redirect_delay=%.1fs",
+                    side, target.name, attempt_number, requested_model_log, target.model,
+                    upstream.status_code, delay,
+                )
+                last_failure = {
+                    "kind": "json",
+                    "status": 502,
+                    "error_type": "upstream_error",
+                    "code": "upstream_redirect",
+                    "message": message,
+                    "provider": target.name,
+                }
+                continue
+
             if upstream.status_code >= 400:
                 try:
-                    content = await upstream.aread()
+                    content = await _read_limited(upstream, settings.max_error_body_bytes)
+                except _ResponseTooLarge:
+                    await upstream.aclose()
+                    message = f"DeepSeek router: upstream {target.label} error response too large"
+                    delay = record_failure(rt, status=upstream.status_code, message=f"HTTP {upstream.status_code} error response too large")
+                    LOGGER.warning(
+                        "route=%s provider=%s attempt=%d status=%d error_response_too_large delay=%.1fs",
+                        side, target.name, attempt_number, upstream.status_code, delay,
+                    )
+                    last_failure = {
+                        "kind": "json",
+                        "status": 502,
+                        "error_type": "upstream_error",
+                        "code": "upstream_response_too_large",
+                        "message": message,
+                        "provider": target.name,
+                    }
+                    continue
                 except httpx.RequestError as exc:
                     await upstream.aclose()
                     message = f"DeepSeek router: upstream {target.label} response failed: {type(exc).__name__}"
-                    delay = record_failure(rt, status=None, message=f"{type(exc).__name__}: {str(exc)[:200]}")
+                    delay = record_failure(rt, status=None, message=f"{type(exc).__name__}: {exc}")
                     LOGGER.warning(
                         "route=%s provider=%s attempt=%d read_error=%s: %s delay=%.1fs",
-                        side, target.name, attempt_index, type(exc).__name__, str(exc)[:200], delay,
+                        side, target.name, attempt_number, type(exc).__name__, _log_safe(exc), delay,
                     )
                     last_failure = {
                         "kind": "json",
@@ -754,32 +1132,31 @@ def create_app(
                     }
                     continue
                 await upstream.aclose()
-                preview = content[:300].decode("utf-8", "replace")
                 if upstream.status_code in NON_RETRYABLE_HTTP_STATUSES:
                     rt.errors += 1
                     rt.last_status = upstream.status_code
-                    rt.last_error = f"HTTP {upstream.status_code}: {preview}"
+                    rt.last_error = f"HTTP {upstream.status_code}"
                     errors[side] += 1
                     LOGGER.warning(
                         "route=%s provider=%s attempt=%d requested_model=%s upstream_model=%s "
                         "status=%d non_retryable latency_ms=%.0f",
-                        side, target.name, attempt_index, requested_model, target.model,
+                        side, target.name, attempt_number, requested_model_log, target.model,
                         upstream.status_code, latency_ms,
                     )
                     return Response(content=content, status_code=upstream.status_code, headers=out_headers)
 
-                retry_after = _retry_after_seconds(upstream.headers)
+                retry_after, retry_after_raw = _parse_retry_after(upstream.headers)
                 delay = record_failure(
                     rt,
                     status=upstream.status_code,
-                    message=f"HTTP {upstream.status_code}: {preview}",
+                    message=f"HTTP {upstream.status_code}",
                     retry_after=retry_after,
                 )
                 LOGGER.warning(
                     "route=%s provider=%s attempt=%d requested_model=%s upstream_model=%s "
-                    "status=%d retry_after=%s delay=%.1fs latency_ms=%.0f body=%s",
-                    side, target.name, attempt_index, requested_model, target.model,
-                    upstream.status_code, retry_after, delay, latency_ms, preview.replace("\n", " ")[:200],
+                    "status=%d retry_after=%s delay=%.1fs latency_ms=%.0f",
+                    side, target.name, attempt_number, requested_model_log, target.model,
+                    upstream.status_code, retry_after_raw, delay, latency_ms,
                 )
                 last_failure = {
                     "kind": "http",
@@ -790,12 +1167,11 @@ def create_app(
                 }
                 continue
 
-            record_success(rt, status=upstream.status_code)
             LOGGER.info(
                 "route=%s reason=%s holiday=%r provider=%s attempts=%d requested_model=%s "
                 "upstream_model=%s stream=%s status=%d latency_ms=%.0f",
-                side, current.reason, current.holiday, target.name, attempt_index,
-                requested_model, target.model, is_stream, upstream.status_code, latency_ms,
+                side, current.reason, current.holiday, target.name, attempt_number,
+                requested_model_log, target.model, is_stream, upstream.status_code, latency_ms,
             )
 
             if is_stream:
@@ -808,13 +1184,14 @@ def create_app(
                         async for chunk in upstream.aiter_bytes():
                             yield chunk
                     except Exception as exc:
-                        rt.errors += 1
-                        rt.last_error = f"stream error: {type(exc).__name__}: {str(exc)[:200]}"
+                        record_failure(rt, status=None, message=f"stream error: {type(exc).__name__}: {exc}")
                         LOGGER.warning(
                             "route=%s provider=%s upstream_model=%s stream_error=%s: %s",
-                            side, target.name, target.model, type(exc).__name__, str(exc)[:200],
+                            side, target.name, target.model, type(exc).__name__, _log_safe(exc),
                         )
                         raise
+                    else:
+                        record_success(rt, status=upstream.status_code)
                     finally:
                         await upstream.aclose()
 
@@ -825,14 +1202,31 @@ def create_app(
                 )
 
             try:
-                content = await upstream.aread()
+                content = await _read_limited(upstream, settings.max_response_bytes)
+            except _ResponseTooLarge:
+                await upstream.aclose()
+                message = f"DeepSeek router: upstream {target.label} response exceeds {settings.max_response_bytes} bytes"
+                delay = record_failure(rt, status=upstream.status_code, message="response too large")
+                LOGGER.warning(
+                    "route=%s provider=%s attempt=%d status=%d response_too_large delay=%.1fs",
+                    side, target.name, attempt_number, upstream.status_code, delay,
+                )
+                last_failure = {
+                    "kind": "json",
+                    "status": 502,
+                    "error_type": "upstream_error",
+                    "code": "upstream_response_too_large",
+                    "message": message,
+                    "provider": target.name,
+                }
+                continue
             except httpx.RequestError as exc:
                 await upstream.aclose()
                 message = f"DeepSeek router: upstream {target.label} response failed: {type(exc).__name__}"
-                delay = record_failure(rt, status=None, message=f"{type(exc).__name__}: {str(exc)[:200]}")
+                delay = record_failure(rt, status=None, message=f"{type(exc).__name__}: {exc}")
                 LOGGER.warning(
                     "route=%s provider=%s attempt=%d read_error=%s: %s delay=%.1fs",
-                    side, target.name, attempt_index, type(exc).__name__, str(exc)[:200], delay,
+                    side, target.name, attempt_number, type(exc).__name__, _log_safe(exc), delay,
                 )
                 last_failure = {
                     "kind": "json",
@@ -844,12 +1238,27 @@ def create_app(
                 }
                 continue
             await upstream.aclose()
+            record_success(rt, status=upstream.status_code)
             return Response(content=content, status_code=upstream.status_code, headers=out_headers)
+
+        if attempt_number == 0:
+            errors[side] += 1
+            now_m2 = monotonic()
+            wait = min(max(0.0, rt.cooldown_until - now_m2) for rt in pool)
+            retry_after = max(1, int(math.ceil(wait)))
+            return _error(
+                503,
+                f"DeepSeek router: all {side} providers are cooling down; retry in {retry_after}s",
+                error_type="provider_unavailable",
+                code="all_providers_cooling_down",
+                side=side,
+                extra_headers={"Retry-After": str(retry_after)},
+            )
 
         errors[side] += 1
         LOGGER.warning(
             "route=%s all %d provider attempt(s) failed last_provider=%s",
-            side, len(ready), last_failure.get("provider") if last_failure else None,
+            side, attempt_number, last_failure.get("provider") if last_failure else None,
         )
         if last_failure is None:
             return _error(

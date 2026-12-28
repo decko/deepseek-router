@@ -95,7 +95,7 @@ def make_client(
         monotonic_fn=monotonic,
         transport=httpx.MockTransport(upstream),
     )
-    return TestClient(app)
+    return TestClient(app, base_url="http://127.0.0.1")
 
 
 def request_body(**overrides: Any) -> dict[str, Any]:
@@ -110,7 +110,7 @@ def request_body(**overrides: Any) -> dict[str, Any]:
 
 
 def peak_pool(client: TestClient) -> list[dict[str, Any]]:
-    return client.get("/status").json()["provider_pools"]["peak"]
+    return client.get("/status", headers=AUTH).json()["provider_pools"]["peak"]
 
 
 class ProviderPoolTest(unittest.TestCase):
@@ -137,7 +137,7 @@ class ProviderPoolTest(unittest.TestCase):
             self.assertEqual(upstream.bodies[0]["model"], "deepseek-v4.1-flash")
             self.assertEqual(upstream.bodies[1]["model"], "deepseek/deepseek-v4.1-flash")
 
-            status = client.get("/status").json()
+            status = client.get("/status", headers=AUTH).json()
             self.assertEqual(status["requests"]["peak"], 1)
             self.assertEqual(status["errors"]["peak"], 0)
             pool = status["provider_pools"]["peak"]
@@ -268,7 +268,7 @@ class ProviderPoolTest(unittest.TestCase):
             self.assertEqual(response.json()["error"]["message"], "bad request")
             self.assertEqual(response.headers["x-deepseek-router-provider"], "opencode-go")
             self.assertEqual(upstream.hosts, ["opencode.ai"])
-            status = client.get("/status").json()
+            status = client.get("/status", headers=AUTH).json()
             self.assertEqual(status["errors"]["peak"], 1)
             pool = status["provider_pools"]["peak"]
             self.assertEqual(pool[0]["failures"], 0)
@@ -289,7 +289,7 @@ class ProviderPoolTest(unittest.TestCase):
             self.assertEqual(response.json()["error"]["message"], "vercel down")
             self.assertEqual(response.headers["x-deepseek-router-provider"], "vercel-ai-gateway")
             self.assertEqual(upstream.hosts, ["opencode.ai", "ai-gateway.vercel.sh"])
-            status = client.get("/status").json()
+            status = client.get("/status", headers=AUTH).json()
             self.assertEqual(status["errors"]["peak"], 1)
             pool = status["provider_pools"]["peak"]
             self.assertEqual([p["failures"] for p in pool], [1, 1])
@@ -307,7 +307,7 @@ class ProviderPoolTest(unittest.TestCase):
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(response.headers["x-deepseek-router-provider"], "vercel-ai-gateway")
             self.assertEqual(upstream.hosts, ["opencode.ai", "ai-gateway.vercel.sh"])
-            pool = client.get("/status").json()["provider_pools"]["peak"]
+            pool = client.get("/status", headers=AUTH).json()["provider_pools"]["peak"]
             self.assertEqual(pool[0]["failures"], 1)
             self.assertIn("ConnectTimeout", pool[0]["last_error"])
 
@@ -327,7 +327,7 @@ class ProviderPoolTest(unittest.TestCase):
             self.assertEqual(second.headers["retry-after"], "60")
             self.assertEqual(second.headers["x-deepseek-router-route"], "peak")
             self.assertEqual(len(upstream.requests), 2)
-            status = client.get("/status").json()
+            status = client.get("/status", headers=AUTH).json()
             self.assertEqual(status["requests"]["peak"], 2)
             self.assertEqual(status["errors"]["peak"], 2)
             self.assertTrue(all(not p["ready"] for p in status["provider_pools"]["peak"]))

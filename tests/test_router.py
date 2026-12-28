@@ -93,7 +93,7 @@ class RouterTest(unittest.TestCase):
             now_fn=lambda: dt(now),
             transport=httpx.MockTransport(recorder),
         )
-        return TestClient(app)
+        return TestClient(app, base_url="http://127.0.0.1")
 
     def test_auth_and_models(self):
         recorder = Recorder()
@@ -170,7 +170,7 @@ class RouterTest(unittest.TestCase):
             self.assertEqual(second["reasoning_content"], " ")
             self.assertEqual(tool["role"], "tool")
 
-            status = client.get("/status").json()
+            status = client.get("/status", headers=AUTH).json()
             self.assertEqual(status["requests"]["offpeak"], 1)
             self.assertEqual(status["errors"]["offpeak"], 0)
 
@@ -304,7 +304,7 @@ class RouterTest(unittest.TestCase):
             self.assertEqual(response.json(), error_body)
             self.assertEqual(response.headers["x-deepseek-router-route"], "offpeak")
             self.assertEqual(len(recorder.requests), 1)  # no silent failover
-            status = client.get("/status").json()
+            status = client.get("/status", headers=AUTH).json()
             self.assertEqual(status["errors"]["offpeak"], 1)
             self.assertEqual(status["requests"]["offpeak"], 1)
 
@@ -404,7 +404,7 @@ class RouterTest(unittest.TestCase):
     def test_status_reports_route_and_next_switch(self):
         recorder = Recorder()
         with self.client_for("2026-12-23T13:36:00Z", recorder) as client:
-            status = client.get("/status").json()
+            status = client.get("/status", headers=AUTH).json()
             self.assertEqual(status["side"], "offpeak")
             self.assertEqual(status["upstream_model"], "deepseek-flash")
             self.assertEqual(status["until_utc"], "2026-12-24T01:00:00Z")
@@ -415,7 +415,7 @@ class RouterTest(unittest.TestCase):
             self.assertEqual(client.get("/healthz").json()["ok"], True)
 
         with self.client_for("2026-12-24T02:30:00Z", recorder) as client:
-            status = client.get("/status").json()
+            status = client.get("/status", headers=AUTH).json()
             self.assertEqual(status["side"], "peak")
             self.assertEqual(status["upstream_model"], "deepseek-v4.1-flash")
             self.assertEqual(status["until_utc"], "2026-12-24T04:00:00Z")
