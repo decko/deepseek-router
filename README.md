@@ -2,9 +2,9 @@
 
 A small, deterministic, OpenAI-compatible local router for Hermes Agent. For
 each request it checks the DeepSeek peak/off-peak schedule (UTC, Chinese
-holidays included) and forwards to exactly one upstream:
+holidays included) and forwards to the selected side's ordered provider pool:
 
-| Window | Upstream | Model |
+| Window | Primary upstream | Model |
 |---|---|---|
 | **Off-peak** | `https://api.deepseek.com/v1` (DeepSeek platform) | `deepseek-flash` |
 | **Peak** | `https://opencode.ai/zen/go/v1` (OpenCode Go) | `deepseek-v4.1-flash` |
@@ -15,9 +15,12 @@ holidays included) and forwards to exactly one upstream:
   the same `data/holidays.json` (2026–2027 schedules, updated 2026-11-05).
 - Decision is made per request from the UTC clock; in-flight requests never
   switch upstream, and the next request switches at the boundary.
-- No automatic failover: upstream HTTP errors are passed through unchanged;
-  connection/timeout failures return 502/504 with an OpenAI-style error so
-  Hermes surfaces them. If an upstream key is missing, 503 names the env var.
+- Each side can have fallback providers. Retryable failures (connection/read
+  errors, timeouts, and HTTP errors other than 400/413/415/422) move to the next
+  provider; failed providers enter an exponential-backoff cooldown (honoring
+  `Retry-After`) and are skipped until their cooldown expires. If every provider
+  fails, the last upstream error is returned unchanged or as 502/504 so Hermes
+  surfaces it; if a key is missing, 503 names the env var.
 
 ## Hermes configuration (default profile)
 
@@ -71,7 +74,36 @@ curl -s http://127.0.0.1:9137/status | python3 -m json.tool
 ```
 
 The service reads keys from `~/.hermes/.env` at startup (`--env-file`):
-`DEEPSEEK_API_KEY`, `OPENCODE_GO_API_KEY`, `DEEPSEEK_ROUTER_TOKEN`.
+`DEEPSEEK_API_KEY`, `OPENCODE_GO_API_KEY`, plus any configured fallback key
+such as `AI_GATEWAY_API_KEY`, and `DEEPSEEK_ROUTER_TOKEN`.
+
+### Provider pools and failover
+
+Keep the existing `DEEPSEEK_ROUTER_<SIDE>_BASE_URL`, `_MODEL`, `_KEY_ENV` (and
+optional `_NAME`) as the primary provider, then add numbered fallbacks:
+
+```sh
+DEEPSEEK_ROUTER_PEAK_FALLBACK_1_BASE_URL=https://ai-gateway.vercel.sh/v1
+DEEPSEEK_ROUTER_PEAK_FALLBACK_1_MODEL=deepseek/deepseek-v4.1-flash
+DEEPSEEK_ROUTER_PEAK_FALLBACK_1_KEY_ENV=AI_GATEWAY_API_KEY
+DEEPSEEK_ROUTER_PEAK_FALLBACK_1_NAME=vercel-ai-gateway
+```
+
+The same `DEEPSEEK_ROUTER_OFFPEAK_FALLBACK_<n>_*` pattern works off-peak.
+Requests try ready providers in configured order. A retryable failure puts that
+provider into exponential-backoff cooldown and the request fails over to the
+next ready provider; cooldown starts at `BASE_SECONDS`, multiplies by `FACTOR`
+per consecutive failure, caps at `MAX_SECONDS`, and is cleared by a successful
+request. Defaults: base 60s, factor 2, max 1800s (30m), jitter 0.2. Override
+with `DEEPSEEK_ROUTER_BACKOFF_BASE_SECONDS`, `_FACTOR`, `_MAX_SECONDS`,
+`_JITTER`. A provider's `Retry-After` header is honored (capped at `MAX_SECONDS`).
+If all providers are cooling down the router returns 503
+`all_providers_cooling_down` with `Retry-After`. Streaming failover happens
+before SSE starts; a mid-stream failure cannot be replayed transparently.
+
+`/status` includes `provider_pools` with each provider's failures, remaining
+cooldown, successes, errors, last status and last error, plus the backoff
+settings.
 
 ## Endpoints
 
@@ -88,10 +120,11 @@ Base URL: `http://127.0.0.1:9137`
 - Other `/v1/*` paths return a clear 404 (only chat completions/models are
   implemented; Hermes uses `chat_completions` for this model).
 
-Response headers include `x-deepseek-router-route: offpeak|peak` for
-observability. Router logs one line per request with route, reason, requested
-and upstream model, stream flag, status, latency, and whether an OpenCode
-session id was supplied/generated — never keys, prompts, or message bodies.
+Response headers include `x-deepseek-router-route: offpeak|peak` and
+`x-deepseek-router-provider: <name>` for observability. Router logs one line per
+request with route, reason, provider, attempts, requested/upstream model, stream
+flag, status and latency; failed attempts log provider, status/error and
+cooldown delay — never keys, prompts, or message bodies.
 
 ### Compatibility adaptations
 
@@ -110,9 +143,10 @@ Hermes' own DeepSeek / OpenCode Go profiles at the boundary:
   dropped.
 - DeepSeek `response_format: {type: json_schema}` is downgraded to
   `json_object` (native DeepSeek returns 400 for `json_schema`).
-- OpenCode Go requests get attribution headers (`HTTP-Referer`, `X-Title`,
+- OpenCode-hosted requests get attribution headers (`HTTP-Referer`, `X-Title`,
   `User-Agent`) and an `x-opencode-session` header (forwarded from Hermes, or
-  generated as `oneshot-<16hex>` for sessionless calls).
+  generated as `oneshot-<16hex>` for sessionless calls); other providers get
+  generic headers.
 - Hop-by-hop and content-encoding headers are filtered; upstream responses use
   `Accept-Encoding: identity` and decoded bytes are forwarded.
 
@@ -132,5 +166,7 @@ dates or inclusive `YYYY-MM-DD..YYYY-MM-DD` ranges for ad-hoc dates. After 2027
   `--now` test override).
 - `tests/test_schedule.py` — boundary/status tests mirroring the extension.
 - `tests/test_router.py` — mocked-upstream HTTP tests (routing, adaptation,
-  streaming, errors, auth, no-failover).
+  streaming, errors, auth).
+- `tests/test_pool.py` — provider fallback, cooldown/backoff, Retry-After and
+  all-providers-failed tests.
 - `deepseek-router.service` — systemd user unit template.
